@@ -1,8 +1,8 @@
 package server
 
 import (
+	"crypto/tls"
 	"encoding/json"
-    "crypto/tls"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -211,45 +211,45 @@ func TestRouter_UpdatingOptions(t *testing.T) {
 }
 
 func TestRouter_CanonicalHostRedirect(t *testing.T) {
-    router := testRouter(t)
-    _, target := testBackend(t, "first", http.StatusOK)
+	router := testRouter(t)
+	_, target := testBackend(t, "first", http.StatusOK)
 
-    serviceOptions := defaultServiceOptions
-    serviceOptions.Hosts = []string{"example.com", "www.example.com"}
-    serviceOptions.CanonicalHost = "example.com"
+	serviceOptions := defaultServiceOptions
+	serviceOptions.Hosts = []string{"example.com", "www.example.com"}
+	serviceOptions.CanonicalHost = "example.com"
 
-    require.NoError(t, router.DeployService("service1", []string{target}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
+	require.NoError(t, router.DeployService("service1", []string{target}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
 
-    statusCode, _ := sendGETRequest(router, "http://www.example.com/")
-    assert.Equal(t, http.StatusMovedPermanently, statusCode)
+	statusCode, _ := sendGETRequest(router, "http://www.example.com/")
+	assert.Equal(t, http.StatusMovedPermanently, statusCode)
 
-    statusCode, body := sendGETRequest(router, "http://example.com/")
-    assert.Equal(t, http.StatusOK, statusCode)
-    assert.Equal(t, "first", body)
+	statusCode, body := sendGETRequest(router, "http://example.com/")
+	assert.Equal(t, http.StatusOK, statusCode)
+	assert.Equal(t, "first", body)
 }
 
 func TestRouter_CanonicalHostRedirectWithTLS(t *testing.T) {
-    router := testRouter(t)
-    _, target := testBackend(t, "first", http.StatusOK)
+	router := testRouter(t)
+	_, target := testBackend(t, "first", http.StatusOK)
 
-    serviceOptions := defaultServiceOptions
-    serviceOptions.Hosts = []string{"example.com", "www.example.com"}
-    serviceOptions.CanonicalHost = "example.com"
-    serviceOptions.TLSEnabled = true
-    serviceOptions.TLSRedirect = true
+	serviceOptions := defaultServiceOptions
+	serviceOptions.Hosts = []string{"example.com", "www.example.com"}
+	serviceOptions.CanonicalHost = "example.com"
+	serviceOptions.TLSEnabled = true
+	serviceOptions.TLSRedirect = true
 
-    require.NoError(t, router.DeployService("service1", []string{target}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
+	require.NoError(t, router.DeployService("service1", []string{target}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
 
-    // Should go directly to https://example.com in a single redirect
-    statusCode, _ := sendGETRequest(router, "http://www.example.com/")
-    assert.Equal(t, http.StatusMovedPermanently, statusCode)
+	// Should go directly to https://example.com in a single redirect
+	statusCode, _ := sendGETRequest(router, "http://www.example.com/")
+	assert.Equal(t, http.StatusMovedPermanently, statusCode)
 
-    // HTTPS request to non-canonical host should redirect to canonical host but remain HTTPS
-    req := httptest.NewRequest(http.MethodGet, "https://www.example.com/", nil)
-    req.TLS = &tls.ConnectionState{}
-    w := httptest.NewRecorder()
-    router.ServeHTTP(w, req)
-    assert.Equal(t, http.StatusMovedPermanently, w.Result().StatusCode)
+	// HTTPS request to non-canonical host should redirect to canonical host but remain HTTPS
+	req := httptest.NewRequest(http.MethodGet, "https://www.example.com/", nil)
+	req.TLS = &tls.ConnectionState{}
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusMovedPermanently, w.Result().StatusCode)
 }
 
 func TestRouter_DeploymentsWithErrorsDoNotUpdateService(t *testing.T) {
@@ -683,6 +683,57 @@ func TestRouter_WildcardDomainsCannotBeUsedWithAutomaticTLS(t *testing.T) {
 	require.Equal(t, ErrorAutomaticTLSDoesNotSupportWildcards, err)
 }
 
+func TestRouter_HostlessTLSServiceWithStaticCertificate(t *testing.T) {
+	router := testRouter(t)
+	_, target := testBackend(t, "first", http.StatusOK)
+
+	certPath, keyPath := prepareTestCertificateFiles(t)
+	serviceOptions := defaultServiceOptions
+	serviceOptions.TLSEnabled = true
+	serviceOptions.TLSCertificatePath = certPath
+	serviceOptions.TLSPrivateKeyPath = keyPath
+
+	require.NoError(t, router.DeployService("service1", []string{target}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
+
+	for _, serverName := range []string{"vizitka.app", "janes-studio.com"} {
+		cert, err := router.GetCertificate(&tls.ClientHelloInfo{ServerName: serverName})
+		require.NoError(t, err)
+		require.NotNil(t, cert)
+		assert.Equal(t, []string{"Acme Co"}, cert.Leaf.Issuer.Organization)
+	}
+}
+
+func TestRouter_HostlessTLSFallbackCoexistsWithHostSpecificTLSService(t *testing.T) {
+	router := testRouter(t)
+	_, first := testBackend(t, "first", http.StatusOK)
+	_, fallback := testBackend(t, "fallback", http.StatusOK)
+
+	certPath, keyPath := prepareTestCertificateFiles(t)
+	serviceOptions := defaultServiceOptions
+	serviceOptions.TLSEnabled = true
+	serviceOptions.TLSCertificatePath = certPath
+	serviceOptions.TLSPrivateKeyPath = keyPath
+
+	serviceOptions.Hosts = []string{"app.example.com"}
+	require.NoError(t, router.DeployService("first", []string{first}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
+	serviceOptions.Hosts = nil
+	require.NoError(t, router.DeployService("fallback", []string{fallback}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
+
+	hostCert, err := router.GetCertificate(&tls.ClientHelloInfo{ServerName: "app.example.com"})
+	require.NoError(t, err)
+	fallbackCert, err := router.GetCertificate(&tls.ClientHelloInfo{ServerName: "janes-studio.com"})
+	require.NoError(t, err)
+	assert.NotSame(t, hostCert, fallbackCert)
+
+	statusCode, body := sendGETRequest(router, "https://app.example.com/")
+	assert.Equal(t, http.StatusOK, statusCode)
+	assert.Equal(t, "first", body)
+
+	statusCode, body = sendGETRequest(router, "https://janes-studio.com/")
+	assert.Equal(t, http.StatusOK, statusCode)
+	assert.Equal(t, "fallback", body)
+}
+
 func TestRouter_ServiceFailingToBecomeHealthy(t *testing.T) {
 	router := testRouter(t)
 	_, target := testBackend(t, "", http.StatusInternalServerError)
@@ -769,6 +820,33 @@ func TestRouter_RestoreLastSavedState(t *testing.T) {
 	statusCode, body = sendGETRequest(router, "https://other.example.com/api")
 	assert.Equal(t, http.StatusOK, statusCode)
 	assert.Equal(t, "third", body)
+}
+
+func TestRouter_RestoreHostlessTLSServiceFromSavedState(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+
+	_, target := testBackend(t, "first", http.StatusOK)
+
+	certPath, keyPath := prepareTestCertificateFiles(t)
+	serviceOptions := defaultServiceOptions
+	serviceOptions.TLSEnabled = true
+	serviceOptions.TLSCertificatePath = certPath
+	serviceOptions.TLSPrivateKeyPath = keyPath
+
+	router := NewRouter(statePath)
+	require.NoError(t, router.DeployService("service1", []string{target}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
+
+	router = NewRouter(statePath)
+	require.NoError(t, router.RestoreLastSavedState())
+
+	cert, err := router.GetCertificate(&tls.ClientHelloInfo{ServerName: "vizitka.app"})
+	require.NoError(t, err)
+	require.NotNil(t, cert)
+	assert.Equal(t, []string{"Acme Co"}, cert.Leaf.Issuer.Organization)
+
+	statusCode, body := sendGETRequest(router, "https://janes-studio.com/")
+	assert.Equal(t, http.StatusOK, statusCode)
+	assert.Equal(t, "first", body)
 }
 
 // Helpers

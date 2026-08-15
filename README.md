@@ -142,6 +142,19 @@ your certificate file and the corresponding private key:
 
     kamal-proxy deploy service1 --target web-1:3000 --host app1.example.com --tls --tls-certificate-path cert.pem --tls-private-key-path key.pem
 
+Unlike automatic TLS, a custom certificate does not require hosts to be
+configured. Omitting `--host` registers the service as the catch-all, so it
+will receive requests for any host that no other service claims:
+
+    kamal-proxy deploy service1 --target web-1:3000 --tls --tls-certificate-path cert.pem --tls-private-key-path key.pem
+
+In this mode, the static certificate is offered for any SNI server name that
+the catch-all handles, and it is the client's responsibility to decide whether
+to accept it. Only one service can own the empty-host, root-path fallback at a
+time. This setup works best with an origin-only certificate (such as a
+Cloudflare origin certificate) kept behind its trusted edge, with direct
+access to the origin restricted where practical.
+
 
 ## Specifying `run` options with environment variables
 
