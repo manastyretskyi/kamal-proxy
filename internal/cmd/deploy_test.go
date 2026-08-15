@@ -67,6 +67,41 @@ func TestDeployCommand_TLSOnDemandURL(t *testing.T) {
 	})
 }
 
+func TestDeployCommand_TLSCustomCertificate(t *testing.T) {
+	t.Run("host is not required when a custom certificate is set", func(t *testing.T) {
+		cmd := newDeployCommand()
+		cmd.args.ServiceOptions.TLSEnabled = true
+		cmd.args.ServiceOptions.TLSCertificatePath = "cert.pem"
+		cmd.args.ServiceOptions.TLSPrivateKeyPath = "key.pem"
+
+		require.NoError(t, cmd.preRun(cmd.cmd, []string{"test-service"}))
+	})
+
+	t.Run("host is still required for automatic TLS", func(t *testing.T) {
+		cmd := newDeployCommand()
+		cmd.args.ServiceOptions.TLSEnabled = true
+
+		err := cmd.preRun(cmd.cmd, []string{"test-service"})
+		require.ErrorContains(t, err, "host must be set when using TLS")
+		require.ErrorIs(t, err, server.ErrServiceOptionsInvalid)
+	})
+
+	t.Run("certificate and private key flags must be set together", func(t *testing.T) {
+		cmd := newDeployCommand()
+		require.NoError(t, cmd.cmd.ParseFlags([]string{"--tls", "--tls-certificate-path", "cert.pem"}))
+
+		err := cmd.cmd.ValidateFlagGroups()
+		require.ErrorContains(t, err, "if any flags in the group [tls-certificate-path tls-private-key-path] are set they must all be set")
+	})
+
+	t.Run("both certificate flags together pass flag validation", func(t *testing.T) {
+		cmd := newDeployCommand()
+		require.NoError(t, cmd.cmd.ParseFlags([]string{"--tls", "--tls-certificate-path", "cert.pem", "--tls-private-key-path", "key.pem"}))
+
+		require.NoError(t, cmd.cmd.ValidateFlagGroups())
+	})
+}
+
 func TestDeployCommand_CanonicalHostValidation(t *testing.T) {
 	tests := []struct {
 		name          string

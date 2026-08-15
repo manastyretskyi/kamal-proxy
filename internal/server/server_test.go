@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/quic-go/quic-go/http3"
 	"github.com/stretchr/testify/assert"
@@ -102,6 +103,49 @@ func TestServer_DeployingHTTPS(t *testing.T) {
 			con.Close()
 		})
 	})
+}
+
+func TestServer_DeployingHostlessHTTPSWithStaticCertificate(t *testing.T) {
+	receivedHost := make(chan string, 1)
+	target := testTarget(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != defaultHealthCheckConfig.Path {
+			receivedHost <- r.Host
+		}
+	})
+	server := testServer(t, false)
+
+	certPath, keyPath := prepareTestCertificateFiles(t)
+	serviceOptions := defaultServiceOptions
+	serviceOptions.TLSEnabled = true
+	serviceOptions.TLSCertificatePath = certPath
+	serviceOptions.TLSPrivateKeyPath = keyPath
+
+	testDeployTarget(t, target, server, serviceOptions)
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				ServerName:         "vizitka.app",
+				InsecureSkipVerify: true,
+			},
+		},
+	}
+
+	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("https://127.0.0.1:%d/", server.HttpsPort()), nil)
+	require.NoError(t, err)
+	req.Host = "janes-studio.com"
+
+	resp, err := client.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	select {
+	case host := <-receivedHost:
+		assert.Equal(t, "janes-studio.com", host)
+	case <-time.After(5 * time.Second):
+		t.Fatal("backend never received the proxied request")
+	}
 }
 
 // Helpers

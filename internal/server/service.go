@@ -146,8 +146,14 @@ func (so ServiceOptions) Validate() error {
 			if err := validateTLSOnDemandURL(so.TLSOnDemandURL); err != nil {
 				return fmt.Errorf("%w: %w", ErrServiceOptionsInvalid, err)
 			}
-		} else if !so.HasConfiguredHosts() {
-			return fmt.Errorf("%w: host must be set when using TLS", ErrServiceOptionsInvalid)
+		} else {
+			if (so.TLSCertificatePath != "") != (so.TLSPrivateKeyPath != "") {
+				return fmt.Errorf("%w: custom TLS certificate path and private key path must be set together", ErrServiceOptionsInvalid)
+			}
+
+			if !so.HasConfiguredHosts() && !so.HasCustomTLSCertificate() {
+				return fmt.Errorf("%w: host must be set when using TLS", ErrServiceOptionsInvalid)
+			}
 		}
 
 		if !slices.Contains(so.PathPrefixes, rootPath) {
@@ -172,6 +178,10 @@ func (so *ServiceOptions) WithHosts(hosts []string) ServiceOptions {
 
 func (so ServiceOptions) HasConfiguredHosts() bool {
 	return len(so.Hosts) > 0 && !slices.Contains(so.Hosts, "")
+}
+
+func (so ServiceOptions) HasCustomTLSCertificate() bool {
+	return so.TLSCertificatePath != "" && so.TLSPrivateKeyPath != ""
 }
 
 func (so *ServiceOptions) WithPathPrefixes(pathPrefixes []string) ServiceOptions {
@@ -454,7 +464,7 @@ func (s *Service) createCertManager(options ServiceOptions) (CertManager, error)
 		return nil, nil
 	}
 
-	if options.TLSCertificatePath != "" && options.TLSPrivateKeyPath != "" {
+	if options.HasCustomTLSCertificate() {
 		return NewStaticCertManager(options.TLSCertificatePath, options.TLSPrivateKeyPath)
 	}
 

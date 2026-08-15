@@ -841,6 +841,85 @@ func TestRouter_RestoreLastSavedState_TLSOnDemandURL(t *testing.T) {
 	assert.Error(t, manager.HostPolicy(context.Background(), "denied.example.com"))
 }
 
+func TestRouter_HostlessServiceWithStaticCertificateServesAnySNI(t *testing.T) {
+	router := testRouter(t)
+	_, target := testBackend(t, "first", http.StatusOK)
+
+	certPath, keyPath := prepareTestCertificateFiles(t)
+	serviceOptions := defaultServiceOptions
+	serviceOptions.TLSEnabled = true
+	serviceOptions.TLSCertificatePath = certPath
+	serviceOptions.TLSPrivateKeyPath = keyPath
+
+	require.NoError(t, router.DeployService("fallback", []string{target}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
+
+	for _, serverName := range []string{"vizitka.app", "janes-studio.com"} {
+		cert, err := router.GetCertificate(&tls.ClientHelloInfo{ServerName: serverName})
+		require.NoError(t, err)
+		require.NotNil(t, cert)
+	}
+
+	_, err := router.GetCertificate(&tls.ClientHelloInfo{ServerName: ""})
+	require.Equal(t, ErrorNoServerName, err)
+}
+
+func TestRouter_HostSpecificServiceTakesPrecedenceOverHostlessTLSFallback(t *testing.T) {
+	router := testRouter(t)
+	_, first := testBackend(t, "first", http.StatusOK)
+	_, second := testBackend(t, "second", http.StatusOK)
+
+	certPath, keyPath := prepareTestCertificateFiles(t)
+	serviceOptions := defaultServiceOptions
+	serviceOptions.TLSEnabled = true
+	serviceOptions.TLSCertificatePath = certPath
+	serviceOptions.TLSPrivateKeyPath = keyPath
+
+	require.NoError(t, router.DeployService("fallback", []string{first}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
+
+	serviceOptions.Hosts = []string{"specific.example.com"}
+	require.NoError(t, router.DeployService("specific", []string{second}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
+
+	specificCert, err := router.GetCertificate(&tls.ClientHelloInfo{ServerName: "specific.example.com"})
+	require.NoError(t, err)
+
+	fallbackCert, err := router.GetCertificate(&tls.ClientHelloInfo{ServerName: "anything-else.example.com"})
+	require.NoError(t, err)
+
+	expectedSpecific, err := router.services.Get("specific").certManager.GetCertificate(&tls.ClientHelloInfo{ServerName: "specific.example.com"})
+	require.NoError(t, err)
+	assert.Same(t, expectedSpecific, specificCert)
+
+	expectedFallback, err := router.services.Get("fallback").certManager.GetCertificate(&tls.ClientHelloInfo{ServerName: "anything-else.example.com"})
+	require.NoError(t, err)
+	assert.Same(t, expectedFallback, fallbackCert)
+}
+
+func TestRouter_RestoreLastSavedState_HostlessStaticCertificate(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+
+	_, target := testBackend(t, "first", http.StatusOK)
+
+	certPath, keyPath := prepareTestCertificateFiles(t)
+	serviceOptions := defaultServiceOptions
+	serviceOptions.TLSEnabled = true
+	serviceOptions.TLSCertificatePath = certPath
+	serviceOptions.TLSPrivateKeyPath = keyPath
+
+	router := NewRouter(statePath)
+	require.NoError(t, router.DeployService("fallback", []string{target}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
+
+	router = NewRouter(statePath)
+	require.NoError(t, router.RestoreLastSavedState())
+
+	service := router.services.Get("fallback")
+	require.NotNil(t, service)
+	require.IsType(t, &StaticCertManager{}, service.certManager)
+
+	cert, err := router.GetCertificate(&tls.ClientHelloInfo{ServerName: "vizitka.app"})
+	require.NoError(t, err)
+	require.NotNil(t, cert)
+}
+
 // Helpers
 
 func testRouter(t *testing.T) *Router {
