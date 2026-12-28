@@ -310,7 +310,10 @@ func (t *Target) rewrite(req *httputil.ProxyRequest) {
 	req.SetURL(t.targetURL)
 	req.Out.Host = req.In.Host
 
-	req.Out.URL.Path = RoutedTargetPath(req.In)
+	if RoutingContext(req.In) != nil {
+		req.Out.URL.Path = RoutedTargetPath(req.In)
+		req.Out.URL.RawPath = ""
+	}
 
 	// Ensure query params are preserved exactly, including those we could not
 	// parse.
@@ -361,6 +364,12 @@ func (t *Target) handleProxyError(w http.ResponseWriter, r *http.Request, err er
 		return
 	}
 
+	if t.isRequestBodyTimeout(err) || requestBodyTimedOut(r) {
+		slog.Info("Timed out reading request body", "target", t.Address(), "path", r.URL.Path, "error", err)
+		SetErrorResponse(w, r, http.StatusRequestTimeout, nil)
+		return
+	}
+
 	if t.isGatewayTimeout(err) {
 		SetErrorResponse(w, r, http.StatusGatewayTimeout, nil)
 		return
@@ -394,9 +403,12 @@ func (t *Target) isRequestEntityTooLarge(err error) bool {
 	return errors.As(err, &maxBytesError)
 }
 
+func (t *Target) isRequestBodyTimeout(err error) bool {
+	return errors.Is(err, ErrRequestBodyTimeout)
+}
+
 func (t *Target) isGatewayTimeout(err error) bool {
-	var netErr net.Error
-	if errors.As(err, &netErr) {
+	if netErr, ok := errors.AsType[net.Error](err); ok {
 		return netErr.Timeout()
 	}
 	return false
@@ -502,6 +514,11 @@ func (w *targetResponseWriter) Header() http.Header {
 }
 
 func (w *targetResponseWriter) WriteHeader(statusCode int) {
+	if !isFinalStatus(statusCode) {
+		w.writeInformationalHeader(statusCode)
+		return
+	}
+
 	if w.cookieScope != nil {
 		w.cookieScope.ApplyToHeader(w.header)
 	}
@@ -509,6 +526,24 @@ func (w *targetResponseWriter) WriteHeader(statusCode int) {
 
 	w.ResponseWriter.WriteHeader(statusCode)
 	w.headerWritten = true
+}
+
+// writeInformationalHeader sends a 1xx response with its own headers. The
+// downstream header map is not cleared after a 1xx is written, so restore it
+// to keep those headers out of the final response.
+func (w *targetResponseWriter) writeInformationalHeader(statusCode int) {
+	if w.cookieScope != nil {
+		w.cookieScope.ApplyToHeader(w.header)
+	}
+
+	header := w.ResponseWriter.Header()
+	saved := header.Clone()
+	maps.Copy(header, w.header)
+
+	w.ResponseWriter.WriteHeader(statusCode)
+
+	clear(header)
+	maps.Copy(header, saved)
 }
 
 func (w *targetResponseWriter) Write(b []byte) (int, error) {

@@ -109,18 +109,29 @@ func TestServiceOptions_Validate(t *testing.T) {
 		require.ErrorIs(t, err, ErrServiceOptionsInvalid)
 	}
 
-	assertNotValid(ServiceOptions{TLSEnabled: true}, "host must be set when using TLS")
-	assertNotValid(ServiceOptions{Hosts: []string{""}, TLSEnabled: true}, "host must be set when using TLS")
-	assertNotValid(ServiceOptions{Hosts: []string{"*.example.com", ""}, TLSEnabled: true}, "host must be set when using TLS")
+	assertNotValid(ServiceOptions{TLSEnabled: true}, "host must be set when using automatic TLS")
+	assertNotValid(ServiceOptions{Hosts: []string{""}, TLSEnabled: true}, "host must be set when using automatic TLS")
+	assertNotValid(ServiceOptions{Hosts: []string{"*.example.com", ""}, TLSEnabled: true}, "host must be set when using automatic TLS")
 
 	assertValid(ServiceOptions{Hosts: []string{"example.com"}, TLSEnabled: true})
 	assertValid(ServiceOptions{Hosts: []string{"example.com", "*.example.com"}, TLSEnabled: true})
+
+	assertValid(ServiceOptions{TLSEnabled: true, TLSCertificatePath: "cert.pem", TLSPrivateKeyPath: "key.pem"})
+	assertValid(ServiceOptions{Hosts: []string{""}, TLSEnabled: true, TLSCertificatePath: "cert.pem", TLSPrivateKeyPath: "key.pem"})
+	assertValid(ServiceOptions{Hosts: []string{"*.example.com"}, TLSEnabled: true, TLSCertificatePath: "cert.pem", TLSPrivateKeyPath: "key.pem"})
+	assertNotValid(ServiceOptions{TLSEnabled: true, TLSCertificatePath: "cert.pem"}, "host must be set when using automatic TLS")
+	assertNotValid(ServiceOptions{TLSEnabled: true, TLSPrivateKeyPath: "key.pem"}, "host must be set when using automatic TLS")
+	assertNotValid(ServiceOptions{PathPrefixes: []string{"/api"}, TLSEnabled: true, TLSCertificatePath: "cert.pem", TLSPrivateKeyPath: "key.pem"}, "TLS settings must be specified on the root path service")
 
 	assertNotValid(ServiceOptions{Hosts: []string{"example.com"}, PathPrefixes: []string{"/api"}, TLSEnabled: true}, "TLS settings must be specified on the root path service")
 	assertValid(ServiceOptions{Hosts: []string{"example.com"}, PathPrefixes: []string{"/"}, TLSEnabled: true})
 
 	assertNotValid(ServiceOptions{Hosts: []string{"example.com", "www.example.com"}, CanonicalHost: "api.example.com"}, "canonical-host 'api.example.com' must be present in the hosts list: [example.com www.example.com]")
 	assertValid(ServiceOptions{Hosts: []string{"example.com", "www.example.com"}, CanonicalHost: "www.example.com"})
+
+	assertValid(ServiceOptions{Hosts: []string{"example.com"}, TLSEnabled: true, TLSPolicy: TLSPolicyTLS12})
+	assertValid(ServiceOptions{Hosts: []string{"example.com"}, TLSEnabled: true, TLSPolicy: TLSPolicyTLS13})
+	assertNotValid(ServiceOptions{Hosts: []string{"example.com"}, TLSEnabled: true, TLSPolicy: "tls11"}, "unknown TLS policy 'tls11'")
 
 	assertValid(ServiceOptions{TLSEnabled: true, TLSOnDemandURL: "/allow-host"})
 	assertValid(ServiceOptions{TLSEnabled: true, TLSOnDemandURL: "https://example.com/allow-host"})
@@ -274,6 +285,7 @@ func TestService_MarshallingState(t *testing.T) {
 	service.UpdateLoadBalancer(NewLoadBalancer(service.active.Targets(), DefaultWriterAffinityTimeout, false), TargetSlotRollout)
 
 	require.NoError(t, service.SetRolloutSplit(20, []string{"first"}))
+	require.NoError(t, service.EnableRollout())
 
 	var buf bytes.Buffer
 	err := json.NewEncoder(&buf).Encode(service)
@@ -293,6 +305,52 @@ func TestService_MarshallingState(t *testing.T) {
 
 	assert.Equal(t, 20, service2.rolloutController.Percentage)
 	assert.Equal(t, []string{"first"}, service2.rolloutController.Allowlist)
+	assert.True(t, service2.rolloutController.Enabled)
+}
+
+func TestService_MarshallingStateAfterRemovingRollout(t *testing.T) {
+	service := testCreateService(t, defaultServiceOptions, defaultTargetOptions)
+	t.Cleanup(service.Dispose)
+	service.UpdateLoadBalancer(NewLoadBalancer(service.active.Targets(), DefaultWriterAffinityTimeout, false), TargetSlotRollout)
+	require.NoError(t, service.SetRolloutSplit(20, []string{"first"}))
+
+	removed, err := service.RemoveRollout()
+	require.NoError(t, err)
+	removed.Dispose()
+
+	var buf bytes.Buffer
+	require.NoError(t, json.NewEncoder(&buf).Encode(service))
+
+	var service2 Service
+	require.NoError(t, json.NewDecoder(&buf).Decode(&service2))
+	t.Cleanup(service2.Dispose)
+
+	assert.Nil(t, service2.rollout)
+	assert.Nil(t, service2.rolloutController)
+}
+
+func TestService_RemovingRolloutWhileDrainingAndMarshalling(t *testing.T) {
+	service := testCreateService(t, defaultServiceOptions, defaultTargetOptions)
+	t.Cleanup(service.Dispose)
+
+	for range 50 {
+		targets, err := NewTargetList(nil, nil, defaultTargetOptions)
+		require.NoError(t, err)
+		service.UpdateLoadBalancer(NewLoadBalancer(targets, DefaultWriterAffinityTimeout, false), TargetSlotRollout)
+
+		PerformConcurrently(
+			func() { service.Drain(time.Second) },
+			func() { service.Dispose() },
+			func() { _, _ = json.Marshal(service) },
+			func() {
+				removed, err := service.RemoveRollout()
+				require.NoError(t, err)
+				removed.Dispose()
+			},
+		)
+	}
+
+	assert.Nil(t, service.rollout)
 }
 
 func TestService_UnmarshallingStateFromLegacyFormat(t *testing.T) {

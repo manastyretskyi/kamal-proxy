@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"io"
 	"testing"
 
 	"github.com/spf13/cobra"
@@ -23,7 +24,7 @@ func TestDeployCommand_TLSRequiresHost(t *testing.T) {
 		if allowed {
 			require.NoError(t, err)
 		} else {
-			require.ErrorContains(t, err, "host must be set when using TLS")
+			require.ErrorContains(t, err, "host must be set when using automatic TLS")
 			require.ErrorIs(t, err, server.ErrServiceOptionsInvalid)
 		}
 	}
@@ -34,6 +35,44 @@ func TestDeployCommand_TLSRequiresHost(t *testing.T) {
 
 	assertTLSHostValidation(t, []string{"example.com"}, true)
 	assertTLSHostValidation(t, []string{"example.com", "*.example.com"}, true)
+}
+
+func TestDeployCommand_TLSWithCustomCertificateDoesNotRequireHost(t *testing.T) {
+	for _, hosts := range [][]string{nil, {""}, {"example.com"}, {"*.example.com"}} {
+		cmd := newDeployCommand()
+		cmd.args.ServiceOptions.Hosts = hosts
+		cmd.args.ServiceOptions.TLSEnabled = true
+		cmd.args.ServiceOptions.TLSCertificatePath = "cert.pem"
+		cmd.args.ServiceOptions.TLSPrivateKeyPath = "key.pem"
+
+		require.NoError(t, cmd.preRun(cmd.cmd, []string{"test-service"}), "hosts: %v", hosts)
+	}
+}
+
+func TestDeployCommand_CertificateFlagPairing(t *testing.T) {
+	execute := func(args ...string) error {
+		cmd := newDeployCommand()
+		cmd.cmd.RunE = func(cmd *cobra.Command, args []string) error { return nil }
+		cmd.cmd.SetOut(io.Discard)
+		cmd.cmd.SetErr(io.Discard)
+		cmd.cmd.SetArgs(args)
+		return cmd.cmd.Execute()
+	}
+
+	err := execute("service1", "--target", "web-1:3000", "--host", "app.example.com", "--tls", "--tls-certificate-path", "cert.pem")
+	require.ErrorContains(t, err, "they must all be set")
+
+	err = execute("service1", "--target", "web-1:3000", "--host", "app.example.com", "--tls", "--tls-private-key-path", "key.pem")
+	require.ErrorContains(t, err, "they must all be set")
+
+	err = execute("service1", "--target", "web-1:3000", "--tls", "--tls-certificate-path", "cert.pem")
+	require.ErrorContains(t, err, "host must be set when using automatic TLS")
+
+	err = execute("service1", "--target", "web-1:3000", "--tls")
+	require.ErrorContains(t, err, "host must be set when using automatic TLS")
+
+	err = execute("service1", "--target", "web-1:3000", "--tls", "--tls-certificate-path", "cert.pem", "--tls-private-key-path", "key.pem")
+	require.NoError(t, err)
 }
 
 func TestDeployCommand_TLSOnDemandURL(t *testing.T) {
@@ -134,4 +173,49 @@ func TestDeployCommand_CanonicalHostValidation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDeployCommand_TLSPolicy(t *testing.T) {
+	preRun := func(t *testing.T, flags ...string) (*deployCommand, error) {
+		t.Helper()
+
+		cmd := newDeployCommand()
+		require.NoError(t, cmd.cmd.ParseFlags(append([]string{"--target", "web:3000", "--host", "example.com"}, flags...)))
+
+		return cmd, cmd.preRun(cmd.cmd, []string{"test-service"})
+	}
+
+	t.Run("uses the default policy when not specified", func(t *testing.T) {
+		cmd, err := preRun(t)
+		require.NoError(t, err)
+		assert.Equal(t, server.DefaultTLSPolicy, cmd.args.ServiceOptions.TLSPolicy)
+
+		cmd, err = preRun(t, "--tls")
+		require.NoError(t, err)
+		assert.Equal(t, server.DefaultTLSPolicy, cmd.args.ServiceOptions.TLSPolicy)
+	})
+
+	t.Run("accepts a policy when TLS is enabled", func(t *testing.T) {
+		cmd, err := preRun(t, "--tls", "--tls-policy", "tls12")
+		require.NoError(t, err)
+		assert.Equal(t, server.TLSPolicyTLS12, cmd.args.ServiceOptions.TLSPolicy)
+
+		cmd, err = preRun(t, "--tls", "--tls-policy", "tls13")
+		require.NoError(t, err)
+		assert.Equal(t, server.TLSPolicyTLS13, cmd.args.ServiceOptions.TLSPolicy)
+	})
+
+	t.Run("rejects a policy when TLS is not enabled", func(t *testing.T) {
+		_, err := preRun(t, "--tls-policy", "tls12")
+		require.ErrorContains(t, err, "tls-policy can only be set when TLS is enabled")
+
+		_, err = preRun(t, "--tls-policy", "tls13")
+		require.ErrorContains(t, err, "tls-policy can only be set when TLS is enabled")
+	})
+
+	t.Run("rejects an unknown policy", func(t *testing.T) {
+		_, err := preRun(t, "--tls", "--tls-policy", "tls11")
+		require.ErrorContains(t, err, "unknown TLS policy 'tls11'")
+		require.ErrorIs(t, err, server.ErrServiceOptionsInvalid)
+	})
 }

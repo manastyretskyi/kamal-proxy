@@ -118,6 +118,12 @@ the original path (including the prefix), specify `--strip-path-prefix=false`:
 
     kamal-proxy deploy service1 --target web-1:3000 --path-prefix=/api --strip-path-prefix=false
 
+Path prefixes are matched against the request path after resolving `.` and
+`..` segments and collapsing repeated slashes, so `/other/../api/users` is
+routed to the `/api` service. When the prefix is stripped, the upstream
+receives that cleaned path with the prefix removed. Otherwise the path is
+forwarded exactly as it was sent.
+
 
 ### Excluding paths from metrics
 
@@ -191,6 +197,61 @@ or need to install Cloudflare origin certificate, you can manually specify path 
 your certificate file and the corresponding private key:
 
     kamal-proxy deploy service1 --target web-1:3000 --host app1.example.com --tls --tls-certificate-path cert.pem --tls-private-key-path key.pem
+
+Unlike automatic TLS, a custom certificate does not require hosts to be
+configured. Omitting `--host` registers the service as the catch-all, so it
+will receive requests for any host that no other service claims:
+
+    kamal-proxy deploy service1 --target web-1:3000 --tls --tls-certificate-path cert.pem --tls-private-key-path key.pem
+
+In this mode, the static certificate is offered for any SNI server name that
+the catch-all handles, and it is the client's responsibility to decide whether
+to accept it. Only one service can own the empty-host, root-path fallback at a
+time. This setup works best with an origin-only certificate (such as a
+Cloudflare origin certificate) kept behind its trusted edge, with direct
+access to the origin restricted where practical.
+
+
+### TLS policy
+
+By default, Kamal Proxy accepts connections that use TLS 1.2 or TLS 1.3, and
+prefers TLS 1.3 when the client supports it. To change this for a service, use
+the `--tls-policy` flag when deploying:
+
+    kamal-proxy deploy service1 --target web-1:3000 --host app1.example.com --tls --tls-policy tls13
+
+The available policies are:
+
+- `tls12` (default): accept TLS 1.2 and later.
+- `tls13`: accept TLS 1.3 only. Clients that do not support TLS 1.3 will not be
+  able to connect.
+
+Each policy name specifies the minimum TLS version that is accepted.
+
+Like the other TLS options, the policy is set on the root path service, and
+applies to all services deployed to other paths on the same host.
+
+
+## Client timeouts
+
+Kamal Proxy closes connections from clients that stop sending data, so that
+slow or stalled clients cannot hold connections open indefinitely. Three
+timeouts apply, each configurable with a `run` option:
+
+- `--read-header-timeout` (default `10s`) bounds the time a client has to send
+  its request headers. It also bounds the TLS handshake.
+- `--idle-timeout` (default `60s`) bounds how long a keep-alive connection may
+  sit idle between requests.
+- `--request-body-timeout` (default `60s`) bounds how long the proxy waits for
+  a client to send more of its request body. The timer restarts with each read
+  of the body, so it limits stalls rather than total upload time. A client
+  that stalls while its body is being forwarded receives a `408 Request
+  Timeout`. If the response was already sent without reading the body (for
+  example a `404` or a redirect), the connection is closed instead.
+
+Setting a timeout to `0` disables it. These timeouts apply to all services;
+`--target-timeout` on `deploy` is separate, and bounds how long the proxy waits
+for a target to respond.
 
 
 ## Specifying `run` options with environment variables

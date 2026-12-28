@@ -1,8 +1,10 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/gob"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -249,7 +251,6 @@ func TestRouter_CanonicalHostRedirectWithTLS(t *testing.T) {
 
 	// HTTPS request to non-canonical host should redirect to canonical host but remain HTTPS
 	req := httptest.NewRequest(http.MethodGet, "https://www.example.com/", nil)
-	req.TLS = &tls.ConnectionState{}
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, req)
 	assert.Equal(t, http.StatusMovedPermanently, w.Result().StatusCode)
@@ -566,6 +567,99 @@ func TestRouter_PathBasedRoutingStripPrefix(t *testing.T) {
 	assert.Equal(t, "/app", body)
 }
 
+func TestRouter_PathBasedRoutingMatchesCleanedPath(t *testing.T) {
+	router := testRouter(t)
+	_, root := testBackendWithHandler(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("root " + r.RequestURI))
+	})
+	_, admin := testBackendWithHandler(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("admin " + r.RequestURI))
+	})
+
+	serviceOptions := defaultServiceOptions
+	serviceOptions.Hosts = []string{"example.com"}
+	require.NoError(t, router.DeployService("root", []string{root}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
+	serviceOptions.PathPrefixes = []string{"/admin"}
+	require.NoError(t, router.DeployService("admin", []string{admin}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
+
+	tests := map[string]string{
+		"/admin/x":               "admin /admin/x",
+		"/admin/x/":              "admin /admin/x/",
+		"/admin/x?a=/../b":       "admin /admin/x?a=/../b",
+		"//admin/x":              "admin //admin/x",
+		"/admin//x":              "admin /admin//x",
+		"/./admin/x":             "admin /./admin/x",
+		"/%2e/admin/x":           "admin /%2e/admin/x",
+		"/other/../admin/x":      "admin /other/../admin/x",
+		"/other/%2e%2e/admin/x":  "admin /other/%2e%2e/admin/x",
+		"/other/%2E%2e/admin/x":  "admin /other/%2E%2e/admin/x",
+		"/other/.%2E/admin/x":    "admin /other/.%2E/admin/x",
+		"/../admin/x":            "admin /../admin/x",
+		"/admin/../x":            "root /admin/../x",
+		"/admin/%2e%2e/x":        "root /admin/%2e%2e/x",
+		"/admin/..":              "root /admin/..",
+		"/admin%2Fx":             "admin /admin%2Fx",
+		"/%61dmin/x":             "admin /%61dmin/x",
+		"/administrator/../x/./": "root /administrator/../x/./",
+		"/admin\\..\\x":          "root /admin%5C..%5Cx",
+		"/x/..\\admin/y":         "root /x/..%5Cadmin/y",
+	}
+
+	for path, expected := range tests {
+		statusCode, body := sendGETRequest(router, "http://example.com"+path)
+		assert.Equal(t, http.StatusOK, statusCode, path)
+		assert.Equal(t, expected, body, path)
+	}
+}
+
+func TestRouter_PathBasedRoutingStripPrefixForwardsCleanedPath(t *testing.T) {
+	router := testRouter(t)
+	_, backend := testBackendWithHandler(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(r.RequestURI))
+	})
+
+	serviceOptions := defaultServiceOptions
+	serviceOptions.StripPrefix = true
+	serviceOptions.PathPrefixes = []string{"/admin"}
+	require.NoError(t, router.DeployService("admin", []string{backend}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
+
+	tests := map[string]string{
+		"/admin/x":       "/x",
+		"/admin":         "/",
+		"/admin/":        "/",
+		"//admin/x":      "/x",
+		"/./admin/x/":    "/x/",
+		"/admin/./x//y/": "/x/y/",
+		"/admin/a%2Fb/c": "/a/b/c",
+		"/admin/a%20b":   "/a%20b",
+		"/%61dmin/x":     "/x",
+	}
+
+	for path, expected := range tests {
+		statusCode, body := sendGETRequest(router, "http://example.com"+path)
+		assert.Equal(t, http.StatusOK, statusCode, path)
+		assert.Equal(t, expected, body, path)
+	}
+
+	statusCode, _ := sendGETRequest(router, "http://example.com/admin/..%2f..%2fsecret")
+	assert.Equal(t, http.StatusNotFound, statusCode)
+}
+
+func TestRouter_HostRoutingForwardsPathUntouched(t *testing.T) {
+	router := testRouter(t)
+	_, backend := testBackendWithHandler(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(r.RequestURI))
+	})
+
+	require.NoError(t, router.DeployService("service1", []string{backend}, defaultEmptyReaders, defaultServiceOptions, defaultTargetOptions, defaultDeploymentOptions))
+
+	for _, path := range []string{"//x", "/a/./b", "/a/../b", "/a/%2e%2e/b", "/a%2Fb"} {
+		statusCode, body := sendGETRequest(router, "http://example.com"+path)
+		assert.Equal(t, http.StatusOK, statusCode, path)
+		assert.Equal(t, path, body, path)
+	}
+}
+
 func TestRouter_HealthCheckWhilePausedWithPathPrefix(t *testing.T) {
 	router := testRouter(t)
 	_, backend := testBackend(t, "ok", http.StatusOK)
@@ -718,6 +812,57 @@ func TestRouter_WildcardDomainsCannotBeUsedWithAutomaticTLS(t *testing.T) {
 	require.Equal(t, ErrorAutomaticTLSDoesNotSupportWildcards, err)
 }
 
+func TestRouter_HostlessTLSServiceWithStaticCertificate(t *testing.T) {
+	router := testRouter(t)
+	_, target := testBackend(t, "first", http.StatusOK)
+
+	certPath, keyPath := prepareTestCertificateFiles(t)
+	serviceOptions := defaultServiceOptions
+	serviceOptions.TLSEnabled = true
+	serviceOptions.TLSCertificatePath = certPath
+	serviceOptions.TLSPrivateKeyPath = keyPath
+
+	require.NoError(t, router.DeployService("service1", []string{target}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
+
+	for _, serverName := range []string{"example.com", "another.example.org"} {
+		cert, err := router.GetCertificate(&tls.ClientHelloInfo{ServerName: serverName})
+		require.NoError(t, err)
+		require.NotNil(t, cert)
+		assert.Equal(t, []string{"Acme Co"}, cert.Leaf.Issuer.Organization)
+	}
+}
+
+func TestRouter_HostlessTLSFallbackCoexistsWithHostSpecificTLSService(t *testing.T) {
+	router := testRouter(t)
+	_, first := testBackend(t, "first", http.StatusOK)
+	_, fallback := testBackend(t, "fallback", http.StatusOK)
+
+	certPath, keyPath := prepareTestCertificateFiles(t)
+	serviceOptions := defaultServiceOptions
+	serviceOptions.TLSEnabled = true
+	serviceOptions.TLSCertificatePath = certPath
+	serviceOptions.TLSPrivateKeyPath = keyPath
+
+	serviceOptions.Hosts = []string{"app.example.com"}
+	require.NoError(t, router.DeployService("first", []string{first}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
+	serviceOptions.Hosts = nil
+	require.NoError(t, router.DeployService("fallback", []string{fallback}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
+
+	hostCert, err := router.GetCertificate(&tls.ClientHelloInfo{ServerName: "app.example.com"})
+	require.NoError(t, err)
+	fallbackCert, err := router.GetCertificate(&tls.ClientHelloInfo{ServerName: "another.example.org"})
+	require.NoError(t, err)
+	assert.NotSame(t, hostCert, fallbackCert)
+
+	statusCode, body := sendGETRequest(router, "https://app.example.com/")
+	assert.Equal(t, http.StatusOK, statusCode)
+	assert.Equal(t, "first", body)
+
+	statusCode, body = sendGETRequest(router, "https://another.example.org/")
+	assert.Equal(t, http.StatusOK, statusCode)
+	assert.Equal(t, "fallback", body)
+}
+
 func TestRouter_ServiceFailingToBecomeHealthy(t *testing.T) {
 	router := testRouter(t)
 	_, target := testBackend(t, "", http.StatusInternalServerError)
@@ -738,6 +883,13 @@ func TestRouter_EnablingRollout(t *testing.T) {
 	_, second := testBackend(t, "second", http.StatusOK)
 
 	require.NoError(t, router.DeployService("service1", []string{first}, defaultEmptyReaders, defaultServiceOptions, defaultTargetOptions, defaultDeploymentOptions))
+
+	assert.Equal(t, ErrorRolloutTargetNotSet, router.SetRolloutSplit("service1", 0, []string{"1"}))
+	assert.Equal(t, ErrorRolloutTargetNotSet, router.EnableRollout("service1"))
+	assert.Equal(t, ErrorRolloutTargetNotSet, router.DisableRollout("service1"))
+	assert.Equal(t, ErrorServiceNotFound, router.EnableRollout("service2"))
+	assert.Equal(t, ErrorServiceNotFound, router.DisableRollout("service2"))
+
 	require.NoError(t, router.SetRolloutTargets("service1", []string{second}, defaultEmptyReaders, defaultDeploymentOptions))
 
 	checkResponse := func(expected string) {
@@ -751,13 +903,173 @@ func TestRouter_EnablingRollout(t *testing.T) {
 	checkResponse("first")
 
 	require.NoError(t, router.SetRolloutSplit("service1", 0, []string{"1"}))
+	checkResponse("first")
+
+	require.NoError(t, router.EnableRollout("service1"))
+	checkResponse("second")
+
+	require.NoError(t, router.DisableRollout("service1"))
+	checkResponse("first")
+
+	require.NoError(t, router.EnableRollout("service1"))
 	checkResponse("second")
 
 	require.NoError(t, router.SetRolloutSplit("service1", 0, []string{"2"}))
 	checkResponse("first")
 
-	require.NoError(t, router.StopRollout("service1"))
+	require.NoError(t, router.SetRolloutSplit("service1", 0, []string{"1"}))
+	checkResponse("second")
+}
+
+func TestRouter_EnablingRolloutBeforeSettingSplit(t *testing.T) {
+	router := testRouter(t)
+	_, first := testBackend(t, "first", http.StatusOK)
+	_, second := testBackend(t, "second", http.StatusOK)
+
+	require.NoError(t, router.DeployService("service1", []string{first}, defaultEmptyReaders, defaultServiceOptions, defaultTargetOptions, defaultDeploymentOptions))
+	require.NoError(t, router.SetRolloutTargets("service1", []string{second}, defaultEmptyReaders, defaultDeploymentOptions))
+
+	checkResponse := func(expected string) {
+		req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+		req.AddCookie(&http.Cookie{Name: "kamal-rollout", Value: "1"})
+		statusCode, body := sendRequest(router, req)
+		assert.Equal(t, http.StatusOK, statusCode)
+		assert.Equal(t, expected, body)
+	}
+
+	require.NoError(t, router.EnableRollout("service1"))
 	checkResponse("first")
+
+	require.NoError(t, router.SetRolloutSplit("service1", 0, []string{"1"}))
+	checkResponse("second")
+}
+
+func TestRouter_RemovingRollout(t *testing.T) {
+	router := testRouter(t)
+	_, first := testBackend(t, "first", http.StatusOK)
+	_, second := testBackend(t, "second", http.StatusOK)
+
+	require.NoError(t, router.DeployService("service1", []string{first}, defaultEmptyReaders, defaultServiceOptions, defaultTargetOptions, defaultDeploymentOptions))
+	assert.Equal(t, ErrorRolloutTargetNotSet, router.RemoveRolloutTargets("service1", DefaultDrainTimeout))
+	assert.Equal(t, ErrorServiceNotFound, router.RemoveRolloutTargets("service2", DefaultDrainTimeout))
+
+	require.NoError(t, router.SetRolloutTargets("service1", []string{second}, defaultEmptyReaders, defaultDeploymentOptions))
+	require.NoError(t, router.SetRolloutSplit("service1", 0, []string{"1"}))
+	require.NoError(t, router.EnableRollout("service1"))
+
+	checkResponse := func(expected string) {
+		req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+		req.AddCookie(&http.Cookie{Name: "kamal-rollout", Value: "1"})
+		statusCode, body := sendRequest(router, req)
+		assert.Equal(t, http.StatusOK, statusCode)
+		assert.Equal(t, expected, body)
+	}
+
+	checkResponse("second")
+
+	require.NoError(t, router.RemoveRolloutTargets("service1", DefaultDrainTimeout))
+	checkResponse("first")
+
+	assert.Equal(t, ErrorRolloutTargetNotSet, router.SetRolloutSplit("service1", 0, []string{"1"}))
+}
+
+func TestRouter_ListActiveServices(t *testing.T) {
+	router := testRouter(t)
+	_, first := testBackend(t, "first", http.StatusOK)
+	_, second := testBackend(t, "second", http.StatusOK)
+	_, third := testBackend(t, "third", http.StatusOK)
+	_, fourth := testBackend(t, "fourth", http.StatusOK)
+
+	_, reader := testBackend(t, "reader", http.StatusOK)
+
+	tlsServiceOptions := defaultServiceOptions
+	tlsServiceOptions.Hosts = []string{"example.com"}
+	tlsServiceOptions.TLSEnabled = true
+	require.NoError(t, router.DeployService("service1", []string{first}, []string{reader}, tlsServiceOptions, defaultTargetOptions, defaultDeploymentOptions))
+
+	pathServiceOptions := defaultServiceOptions
+	pathServiceOptions.PathPrefixes = []string{"/app"}
+	require.NoError(t, router.DeployService("service2", []string{second}, defaultEmptyReaders, pathServiceOptions, defaultTargetOptions, defaultDeploymentOptions))
+
+	mixedHostServiceOptions := defaultServiceOptions
+	mixedHostServiceOptions.Hosts = []string{"example.org", ""}
+	require.NoError(t, router.DeployService("service3", []string{fourth}, defaultEmptyReaders, mixedHostServiceOptions, defaultTargetOptions, defaultDeploymentOptions))
+
+	services := router.ListActiveServices()
+	assert.Len(t, services, 3)
+
+	service1 := services["service1"]
+	assert.Equal(t, nonNullList{"example.com"}, service1.Hosts)
+	assert.Equal(t, nonNullList{"/"}, service1.PathPrefixes)
+	assert.Equal(t, nonNullList{first}, service1.Targets)
+	assert.Equal(t, nonNullList{reader}, service1.ReadTargets)
+	assert.True(t, service1.TLS)
+	assert.Equal(t, "running", service1.State)
+	assert.Equal(t, RolloutDescription{Allowlist: nonNullList{}}, service1.Rollout)
+
+	service2 := services["service2"]
+	assert.Equal(t, nonNullList{"*"}, service2.Hosts)
+	assert.Equal(t, nonNullList{"/app"}, service2.PathPrefixes)
+	assert.Equal(t, nonNullList{second}, service2.Targets)
+	assert.Empty(t, service2.ReadTargets)
+	assert.False(t, service2.TLS)
+	assert.Equal(t, "running", service2.State)
+	assert.False(t, service2.Rollout.Enabled)
+
+	assert.Equal(t, nonNullList{"example.org", "*"}, services["service3"].Hosts)
+
+	require.NoError(t, router.PauseService("service1", time.Second, time.Second))
+
+	services = router.ListActiveServices()
+	assert.Equal(t, "paused", services["service1"].State)
+	assert.Equal(t, "running", services["service2"].State)
+
+	require.NoError(t, router.ResumeService("service1"))
+	require.NoError(t, router.SetRolloutTargets("service2", []string{third}, defaultEmptyReaders, defaultDeploymentOptions))
+
+	services = router.ListActiveServices()
+	assert.Equal(t, nonNullList{third}, services["service2"].Rollout.Targets)
+	assert.False(t, services["service2"].Rollout.Enabled)
+
+	require.NoError(t, router.SetRolloutSplit("service2", 50, []string{"key1"}))
+	require.NoError(t, router.EnableRollout("service2"))
+
+	services = router.ListActiveServices()
+	assert.Equal(t, "running", services["service1"].State)
+	assert.False(t, services["service1"].Rollout.Enabled)
+	assert.Equal(t, RolloutDescription{
+		Enabled:     true,
+		Percentage:  50,
+		Allowlist:   nonNullList{"key1"},
+		Targets:     nonNullList{third},
+		ReadTargets: nonNullList{},
+	}, services["service2"].Rollout)
+
+	require.NoError(t, router.DisableRollout("service2"))
+
+	services = router.ListActiveServices()
+	rollout := services["service2"].Rollout
+	assert.False(t, rollout.Enabled)
+	assert.Equal(t, 50, rollout.Percentage)
+	assert.Equal(t, nonNullList{"key1"}, rollout.Allowlist)
+}
+
+func TestRouter_ListActiveServices_EmptyListsSurviveGobAsJSON(t *testing.T) {
+	router := testRouter(t)
+	_, target := testBackend(t, "first", http.StatusOK)
+	require.NoError(t, router.DeployService("service1", []string{target}, defaultEmptyReaders, defaultServiceOptions, defaultTargetOptions, defaultDeploymentOptions))
+
+	var buffer bytes.Buffer
+	require.NoError(t, gob.NewEncoder(&buffer).Encode(router.ListActiveServices()))
+
+	var services ServiceDescriptionMap
+	require.NoError(t, gob.NewDecoder(&buffer).Decode(&services))
+
+	output, err := json.Marshal(services)
+	require.NoError(t, err)
+	assert.NotContains(t, string(output), "null")
+	assert.Contains(t, string(output), `"read_targets":[]`)
+	assert.Contains(t, string(output), `"allowlist":[]`)
 }
 
 func TestRouter_RestoreLastSavedState(t *testing.T) {
@@ -804,6 +1116,33 @@ func TestRouter_RestoreLastSavedState(t *testing.T) {
 	statusCode, body = sendGETRequest(router, "https://other.example.com/api")
 	assert.Equal(t, http.StatusOK, statusCode)
 	assert.Equal(t, "third", body)
+}
+
+func TestRouter_RestoreHostlessTLSServiceFromSavedState(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+
+	_, target := testBackend(t, "first", http.StatusOK)
+
+	certPath, keyPath := prepareTestCertificateFiles(t)
+	serviceOptions := defaultServiceOptions
+	serviceOptions.TLSEnabled = true
+	serviceOptions.TLSCertificatePath = certPath
+	serviceOptions.TLSPrivateKeyPath = keyPath
+
+	router := NewRouter(statePath)
+	require.NoError(t, router.DeployService("service1", []string{target}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
+
+	router = NewRouter(statePath)
+	require.NoError(t, router.RestoreLastSavedState())
+
+	cert, err := router.GetCertificate(&tls.ClientHelloInfo{ServerName: "example.com"})
+	require.NoError(t, err)
+	require.NotNil(t, cert)
+	assert.Equal(t, []string{"Acme Co"}, cert.Leaf.Issuer.Organization)
+
+	statusCode, body := sendGETRequest(router, "https://another.example.org/")
+	assert.Equal(t, http.StatusOK, statusCode)
+	assert.Equal(t, "first", body)
 }
 
 func TestRouter_RestoreLastSavedState_TLSOnDemandURL(t *testing.T) {
@@ -857,4 +1196,27 @@ func sendRequest(router *Router, req *http.Request) (int, string) {
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, req)
 	return w.Result().StatusCode, string(w.Body.String())
+}
+
+func TestRouter_RestoreLastSavedState_TLSPolicy(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	_, target := testBackend(t, "first", http.StatusOK)
+
+	router := NewRouter(statePath)
+
+	serviceOptions := defaultServiceOptions
+	serviceOptions.Hosts = []string{"default.example.com"}
+	serviceOptions.TLSEnabled = true
+	require.NoError(t, router.DeployService("default", []string{target}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
+
+	serviceOptions.Hosts = []string{"strict.example.com"}
+	serviceOptions.TLSPolicy = TLSPolicyTLS13
+	require.NoError(t, router.DeployService("strict", []string{target}, defaultEmptyReaders, serviceOptions, defaultTargetOptions, defaultDeploymentOptions))
+
+	router = NewRouter(statePath)
+	require.NoError(t, router.RestoreLastSavedState())
+
+	assert.Equal(t, TLSPolicyTLS12, router.TLSPolicyForClient(&tls.ClientHelloInfo{ServerName: "default.example.com"}))
+	assert.Equal(t, TLSPolicyTLS13, router.TLSPolicyForClient(&tls.ClientHelloInfo{ServerName: "strict.example.com"}))
+	assert.Equal(t, DefaultTLSPolicy, router.TLSPolicyForClient(&tls.ClientHelloInfo{ServerName: "unknown.example.com"}))
 }

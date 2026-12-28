@@ -14,6 +14,6 @@ func TestCommandHandler_DeployRejectsInvalidServiceOptions(t *testing.T) {
 		ServiceOptions: ServiceOptions{TLSEnabled: true},
 	}, &result)
 
-	require.ErrorContains(t, err, "host must be set when using TLS")
+	require.ErrorContains(t, err, "host must be set when using automatic TLS")
 	require.ErrorIs(t, err, ErrServiceOptionsInvalid)
 }

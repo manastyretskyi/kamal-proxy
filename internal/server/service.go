@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -43,6 +44,10 @@ const (
 
 	MaxIdleConnsPerHost = 100
 	ProxyBufferSize     = 32 * KB
+
+	DefaultReadHeaderTimeout  = time.Second * 10
+	DefaultIdleTimeout        = time.Second * 60
+	DefaultRequestBodyTimeout = time.Second * 60
 
 	DefaultTargetTimeout       = time.Second * 30
 	DefaultMaxMemoryBufferSize = 1 * MB
@@ -102,6 +107,7 @@ type ServiceOptions struct {
 	TLSPrivateKeyPath           string        `json:"tls_private_key_path"`
 	TLSOnDemandURL              string        `json:"tls_on_demand_url"`
 	TLSRedirect                 bool          `json:"tls_redirect"`
+	TLSPolicy                   TLSPolicy     `json:"tls_policy"`
 	CanonicalHost               string        `json:"canonical_host"`
 	ACMEDirectory               string        `json:"acme_directory"`
 	ACMECachePath               string        `json:"acme_cache_path"`
@@ -120,10 +126,15 @@ func (so *ServiceOptions) ShouldExcludeMetrics(r *http.Request) bool {
 func (so *ServiceOptions) Normalize() {
 	so.Hosts = NormalizeHosts(so.Hosts)
 	so.PathPrefixes = NormalizePathPrefixes(so.PathPrefixes)
+	so.TLSPolicy = cmp.Or(so.TLSPolicy, DefaultTLSPolicy)
 }
 
 func (so ServiceOptions) Validate() error {
 	so.Normalize()
+
+	if _, err := ParseTLSPolicy(string(so.TLSPolicy)); err != nil {
+		return fmt.Errorf("%w: %w", ErrServiceOptionsInvalid, err)
+	}
 
 	if so.TLSOnDemandURL != "" && !so.TLSEnabled {
 		return fmt.Errorf("%w: TLS must be enabled to use a TLS on-demand URL", ErrServiceOptionsInvalid)
@@ -146,8 +157,8 @@ func (so ServiceOptions) Validate() error {
 			if err := validateTLSOnDemandURL(so.TLSOnDemandURL); err != nil {
 				return fmt.Errorf("%w: %w", ErrServiceOptionsInvalid, err)
 			}
-		} else if !so.HasConfiguredHosts() {
-			return fmt.Errorf("%w: host must be set when using TLS", ErrServiceOptionsInvalid)
+		} else if !so.HasConfiguredHosts() && !so.HasCustomCertificate() {
+			return fmt.Errorf("%w: host must be set when using automatic TLS", ErrServiceOptionsInvalid)
 		}
 
 		if !slices.Contains(so.PathPrefixes, rootPath) {
@@ -172,6 +183,10 @@ func (so *ServiceOptions) WithHosts(hosts []string) ServiceOptions {
 
 func (so ServiceOptions) HasConfiguredHosts() bool {
 	return len(so.Hosts) > 0 && !slices.Contains(so.Hosts, "")
+}
+
+func (so ServiceOptions) HasCustomCertificate() bool {
+	return so.TLSCertificatePath != "" && so.TLSPrivateKeyPath != ""
 }
 
 func (so *ServiceOptions) WithPathPrefixes(pathPrefixes []string) ServiceOptions {
@@ -226,9 +241,11 @@ func (s *Service) UpdateOptions(options ServiceOptions, targetOptions TargetOpti
 }
 
 func (s *Service) Dispose() {
-	s.active.Dispose()
-	if s.rollout != nil {
-		s.rollout.Dispose()
+	active, rollout := s.loadBalancers()
+
+	active.Dispose()
+	if rollout != nil {
+		rollout.Dispose()
 	}
 }
 
@@ -257,18 +274,52 @@ func (s *Service) SetRolloutSplit(percentage int, allowlist []string) error {
 		return ErrorRolloutTargetNotSet
 	}
 
-	s.rolloutController = NewRolloutController(percentage, allowlist)
+	s.rolloutController = s.currentRolloutController().WithSplit(percentage, allowlist)
 	slog.Info("Set rollout split", "service", s.name, "percentage", percentage, "allowlist", allowlist)
 	return nil
 }
 
-func (s *Service) StopRollout() error {
+func (s *Service) EnableRollout() error {
+	return s.setRolloutEnabled(true)
+}
+
+func (s *Service) DisableRollout() error {
+	return s.setRolloutEnabled(false)
+}
+
+func (s *Service) setRolloutEnabled(enabled bool) error {
 	s.serviceLock.Lock()
 	defer s.serviceLock.Unlock()
 
-	s.rolloutController = nil
-	slog.Info("Stopped rollout", "service", s.name)
+	if s.rollout == nil {
+		return ErrorRolloutTargetNotSet
+	}
+
+	s.rolloutController = s.currentRolloutController().WithEnabled(enabled)
+	slog.Info("Set rollout state", "service", s.name, "enabled", enabled)
 	return nil
+}
+
+func (s *Service) currentRolloutController() *RolloutController {
+	if s.rolloutController == nil {
+		return NewRolloutController(0, []string{})
+	}
+	return s.rolloutController
+}
+
+func (s *Service) RemoveRollout() (*LoadBalancer, error) {
+	s.serviceLock.Lock()
+	defer s.serviceLock.Unlock()
+
+	if s.rollout == nil {
+		return nil, ErrorRolloutTargetNotSet
+	}
+
+	removed := s.rollout
+	s.rollout = nil
+	s.rolloutController = nil
+	slog.Info("Removed rollout targets", "service", s.name)
+	return removed, nil
 }
 
 func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -299,24 +350,64 @@ type marshalledService struct {
 	LegacyPathPrefixes  []string `json:"path_prefixes,omitempty"`
 }
 
-func (s *Service) MarshalJSON() ([]byte, error) {
-	var rolloutTargets []string
-	var rolloutReaders []string
-	if s.rollout != nil {
-		rolloutTargets = s.rollout.WriteTargets().Names()
-		rolloutReaders = s.rollout.ReadTargets().Names()
+func (s *Service) Describe() ServiceDescription {
+	s.serviceLock.RLock()
+	active, rollout, controller := s.active, s.rollout, s.currentRolloutController()
+	s.serviceLock.RUnlock()
+
+	hosts := make([]string, 0, len(s.options.Hosts))
+	for _, host := range s.options.Hosts {
+		if host == "" {
+			host = "*"
+		}
+		hosts = append(hosts, host)
 	}
+
+	targets, readers := targetNames(active)
+	rolloutTargets, rolloutReaders := targetNames(rollout)
+
+	return ServiceDescription{
+		Hosts:        hosts,
+		PathPrefixes: s.options.PathPrefixes,
+		Targets:      targets,
+		ReadTargets:  readers,
+		TLS:          s.options.TLSEnabled,
+		State:        s.pauseController.GetState().String(),
+		Rollout: RolloutDescription{
+			Enabled:     controller.Enabled,
+			Percentage:  controller.Percentage,
+			Allowlist:   controller.Allowlist,
+			Targets:     rolloutTargets,
+			ReadTargets: rolloutReaders,
+		},
+	}
+}
+
+func targetNames(lb *LoadBalancer) (targets, readers []string) {
+	if lb == nil {
+		return nil, nil
+	}
+	return lb.WriteTargets().Names(), lb.ReadTargets().Names()
+}
+
+func (s *Service) MarshalJSON() ([]byte, error) {
+	s.serviceLock.RLock()
+	active, rollout, rolloutController := s.active, s.rollout, s.rolloutController
+	s.serviceLock.RUnlock()
+
+	activeTargets, activeReaders := targetNames(active)
+	rolloutTargets, rolloutReaders := targetNames(rollout)
 
 	return json.Marshal(marshalledService{
 		Name:              s.name,
-		ActiveTargets:     s.active.WriteTargets().Names(),
-		ActiveReaders:     s.active.ReadTargets().Names(),
+		ActiveTargets:     activeTargets,
+		ActiveReaders:     activeReaders,
 		RolloutTargets:    rolloutTargets,
 		RolloutReaders:    rolloutReaders,
 		Options:           s.options,
 		TargetOptions:     s.targetOptions,
 		PauseController:   s.pauseController,
-		RolloutController: s.rolloutController,
+		RolloutController: rolloutController,
 	})
 }
 
@@ -423,22 +514,32 @@ func (s *Service) initialize(options ServiceOptions, targetOptions TargetOptions
 }
 
 func (s *Service) Drain(timeout time.Duration) {
+	active, rollout := s.loadBalancers()
+
 	PerformConcurrently(
 		func() {
-			s.active.DrainAll(timeout)
+			active.DrainAll(timeout)
 		},
 		func() {
-			if s.rollout != nil {
-				s.rollout.DrainAll(timeout)
+			if rollout != nil {
+				rollout.DrainAll(timeout)
 			}
 		},
 	)
+}
+
+func (s *Service) loadBalancers() (active, rollout *LoadBalancer) {
+	s.serviceLock.RLock()
+	defer s.serviceLock.RUnlock()
+
+	return s.active, s.rollout
 }
 
 func (s *Service) loadBalancerForRequest(req *http.Request) *LoadBalancer {
 	lb := s.active
 	if s.rollout != nil && s.rolloutController != nil && s.rolloutController.RequestUsesRolloutGroup(req) {
 		slog.Debug("Using rollout for request", "service", s.name, "path", req.URL.Path)
+		LoggingRequestContext(req).Rollout = true
 		lb = s.rollout
 	}
 
@@ -454,7 +555,7 @@ func (s *Service) createCertManager(options ServiceOptions) (CertManager, error)
 		return nil, nil
 	}
 
-	if options.TLSCertificatePath != "" && options.TLSPrivateKeyPath != "" {
+	if options.HasCustomCertificate() {
 		return NewStaticCertManager(options.TLSCertificatePath, options.TLSPrivateKeyPath)
 	}
 

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -8,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -38,7 +40,7 @@ func RoutingContext(r *http.Request) *routingContext {
 func RoutedTargetPath(r *http.Request) string {
 	path := r.URL.Path
 	if rc := RoutingContext(r); rc != nil {
-		path = strings.TrimPrefix(path, rc.MatchedPrefix)
+		path = strings.TrimPrefix(CleanRequestPath(path), rc.MatchedPrefix)
 		if path == "" {
 			path = rootPath
 		}
@@ -53,14 +55,45 @@ type Router struct {
 }
 
 type ServiceDescription struct {
-	Host   string `json:"host"`
-	Path   string `json:"path"`
-	TLS    bool   `json:"tls"`
-	Target string `json:"target"`
-	State  string `json:"state"`
+	Hosts        nonNullList        `json:"hosts"`
+	PathPrefixes nonNullList        `json:"path_prefixes"`
+	TLS          bool               `json:"tls"`
+	Targets      nonNullList        `json:"targets"`
+	ReadTargets  nonNullList        `json:"read_targets"`
+	State        string             `json:"state"`
+	Rollout      RolloutDescription `json:"rollout"`
+}
+
+func (sd ServiceDescription) DisplayHosts() string {
+	return strings.Join(sd.Hosts, ",")
+}
+
+func (sd ServiceDescription) DisplayPaths() string {
+	return strings.Join(sd.PathPrefixes, ",")
+}
+
+func (sd ServiceDescription) DisplayTargets() string {
+	return strings.Join(slices.Concat(sd.Targets, sd.ReadTargets), ",")
+}
+
+type RolloutDescription struct {
+	Enabled     bool        `json:"enabled"`
+	Percentage  int         `json:"percentage"`
+	Allowlist   nonNullList `json:"allowlist"`
+	Targets     nonNullList `json:"targets"`
+	ReadTargets nonNullList `json:"read_targets"`
 }
 
 type ServiceDescriptionMap map[string]ServiceDescription
+
+type nonNullList []string
+
+func (l nonNullList) MarshalJSON() ([]byte, error) {
+	if l == nil {
+		return []byte("[]"), nil
+	}
+	return json.Marshal([]string(l))
+}
 
 func NewRouter(statePath string) *Router {
 	return &Router{
@@ -102,7 +135,7 @@ func (r *Router) RestoreLastSavedState() error {
 }
 
 func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
-	service, prefix := r.serviceForRequest(req)
+	service, prefix, tlsPolicy := r.serviceForRequest(req)
 	if service == nil {
 		SetErrorResponse(w, req, http.StatusNotFound, nil)
 		return
@@ -111,6 +144,11 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	if service.options.StripPrefix && prefix != rootPath {
 		ctx := context.WithValue(req.Context(), contextKeyRoutingContext, &routingContext{MatchedPrefix: prefix})
 		req = req.WithContext(ctx)
+	}
+
+	if req.TLS != nil && !tlsPolicy.Permits(req.TLS) {
+		SetErrorResponse(w, req, http.StatusMisdirectedRequest, nil)
+		return
 	}
 
 	service.ServeHTTP(w, req)
@@ -185,7 +223,7 @@ func (r *Router) SetRolloutSplit(name string, percent int, allowList []string) e
 	return service.SetRolloutSplit(percent, allowList)
 }
 
-func (r *Router) StopRollout(name string) error {
+func (r *Router) EnableRollout(name string) error {
 	defer r.saveStateSnapshot()
 
 	service := r.serviceForName(name)
@@ -193,7 +231,37 @@ func (r *Router) StopRollout(name string) error {
 		return ErrorServiceNotFound
 	}
 
-	return service.StopRollout()
+	return service.EnableRollout()
+}
+
+func (r *Router) DisableRollout(name string) error {
+	defer r.saveStateSnapshot()
+
+	service := r.serviceForName(name)
+	if service == nil {
+		return ErrorServiceNotFound
+	}
+
+	return service.DisableRollout()
+}
+
+func (r *Router) RemoveRolloutTargets(name string, drainTimeout time.Duration) error {
+	service := r.serviceForName(name)
+	if service == nil {
+		return ErrorServiceNotFound
+	}
+
+	removed, err := service.RemoveRollout()
+	if err != nil {
+		return err
+	}
+
+	_ = r.saveStateSnapshot()
+
+	removed.Dispose()
+	removed.DrainAll(drainTimeout)
+
+	return nil
 }
 
 func (r *Router) RemoveService(name string) error {
@@ -251,27 +319,17 @@ func (r *Router) ListActiveServices() ServiceDescriptionMap {
 	r.withReadLock(func() error {
 		for name, service := range r.services.All() {
 			if service.active != nil {
-				host := strings.Join(service.options.Hosts, ",")
-				if host == "" {
-					host = "*"
-				}
-
-				path := strings.Join(service.options.PathPrefixes, ",")
-				target := strings.Join(service.active.Targets().Names(), ",")
-
-				result[name] = ServiceDescription{
-					Host:   host,
-					Path:   path,
-					Target: target,
-					TLS:    service.options.TLSEnabled,
-					State:  service.pauseController.GetState().String(),
-				}
+				result[name] = service.Describe()
 			}
 		}
 		return nil
 	})
 
 	return result
+}
+
+func (r *Router) TLSPolicyForClient(hello *tls.ClientHelloInfo) TLSPolicy {
+	return r.tlsPolicyForHost(cmp.Or(hello.ServerName, r.defaultTLSHostname()))
 }
 
 func (r *Router) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
@@ -380,11 +438,12 @@ func (r *Router) saveStateSnapshot() error {
 	return nil
 }
 
-func (r *Router) serviceForRequest(req *http.Request) (*Service, string) {
+func (r *Router) serviceForRequest(req *http.Request) (*Service, string, TLSPolicy) {
 	r.serviceLock.RLock()
 	defer r.serviceLock.RUnlock()
 
-	return r.services.ServiceForRequest(req)
+	service, prefix := r.services.ServiceForRequest(req)
+	return service, prefix, r.services.TLSPolicyForHost(requestHost(req))
 }
 
 func (r *Router) serviceForHost(host string) *Service {
@@ -392,6 +451,13 @@ func (r *Router) serviceForHost(host string) *Service {
 	defer r.serviceLock.RUnlock()
 
 	return r.services.ServiceForHost(host)
+}
+
+func (r *Router) tlsPolicyForHost(host string) TLSPolicy {
+	r.serviceLock.RLock()
+	defer r.serviceLock.RUnlock()
+
+	return r.services.TLSPolicyForHost(host)
 }
 
 func (r *Router) serviceForName(name string) *Service {

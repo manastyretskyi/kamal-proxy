@@ -1,9 +1,11 @@
 package server
 
 import (
+	"cmp"
 	"iter"
 	"net"
 	"net/http"
+	"path"
 	"slices"
 	"strings"
 )
@@ -82,7 +84,20 @@ func (m *ServiceMap) ServiceForHost(host string) *Service {
 	return service
 }
 
+func (m *ServiceMap) TLSPolicyForHost(host string) TLSPolicy {
+	service := m.ServiceForHost(host)
+	if service == nil {
+		return DefaultTLSPolicy
+	}
+
+	return cmp.Or(service.options.TLSPolicy, DefaultTLSPolicy)
+}
+
 func (m *ServiceMap) ServiceForRequest(req *http.Request) (*Service, string) {
+	return m.serviceFor(requestHost(req), CleanRequestPath(req.URL.Path))
+}
+
+func requestHost(req *http.Request) string {
 	host := req.Host
 
 	if strings.Index(host, ":") > 0 {
@@ -92,7 +107,19 @@ func (m *ServiceMap) ServiceForRequest(req *http.Request) (*Service, string) {
 		}
 	}
 
-	return m.serviceFor(host, req.URL.Path)
+	return host
+}
+
+func CleanRequestPath(requestPath string) string {
+	if !strings.HasPrefix(requestPath, "/") {
+		return requestPath
+	}
+
+	cleaned := path.Clean(requestPath)
+	if strings.HasSuffix(requestPath, "/") && cleaned != rootPath {
+		cleaned += "/"
+	}
+	return cleaned
 }
 
 // Private
