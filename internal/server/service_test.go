@@ -109,12 +109,19 @@ func TestServiceOptions_Validate(t *testing.T) {
 		require.ErrorIs(t, err, ErrServiceOptionsInvalid)
 	}
 
-	assertNotValid(ServiceOptions{TLSEnabled: true}, "host must be set when using TLS")
-	assertNotValid(ServiceOptions{Hosts: []string{""}, TLSEnabled: true}, "host must be set when using TLS")
-	assertNotValid(ServiceOptions{Hosts: []string{"*.example.com", ""}, TLSEnabled: true}, "host must be set when using TLS")
+	assertNotValid(ServiceOptions{TLSEnabled: true}, "host must be set when using automatic TLS")
+	assertNotValid(ServiceOptions{Hosts: []string{""}, TLSEnabled: true}, "host must be set when using automatic TLS")
+	assertNotValid(ServiceOptions{Hosts: []string{"*.example.com", ""}, TLSEnabled: true}, "host must be set when using automatic TLS")
 
 	assertValid(ServiceOptions{Hosts: []string{"example.com"}, TLSEnabled: true})
 	assertValid(ServiceOptions{Hosts: []string{"example.com", "*.example.com"}, TLSEnabled: true})
+
+	assertValid(ServiceOptions{TLSEnabled: true, TLSCertificatePath: "cert.pem", TLSPrivateKeyPath: "key.pem"})
+	assertValid(ServiceOptions{Hosts: []string{""}, TLSEnabled: true, TLSCertificatePath: "cert.pem", TLSPrivateKeyPath: "key.pem"})
+	assertValid(ServiceOptions{Hosts: []string{"*.example.com"}, TLSEnabled: true, TLSCertificatePath: "cert.pem", TLSPrivateKeyPath: "key.pem"})
+	assertNotValid(ServiceOptions{TLSEnabled: true, TLSCertificatePath: "cert.pem"}, "host must be set when using automatic TLS")
+	assertNotValid(ServiceOptions{TLSEnabled: true, TLSPrivateKeyPath: "key.pem"}, "host must be set when using automatic TLS")
+	assertNotValid(ServiceOptions{PathPrefixes: []string{"/api"}, TLSEnabled: true, TLSCertificatePath: "cert.pem", TLSPrivateKeyPath: "key.pem"}, "TLS settings must be specified on the root path service")
 
 	assertNotValid(ServiceOptions{Hosts: []string{"example.com"}, PathPrefixes: []string{"/api"}, TLSEnabled: true}, "TLS settings must be specified on the root path service")
 	assertValid(ServiceOptions{Hosts: []string{"example.com"}, PathPrefixes: []string{"/"}, TLSEnabled: true})
